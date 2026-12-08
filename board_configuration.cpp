@@ -6,6 +6,7 @@
 #include "defaults.h"
 #include "settings.h"
 #include "mpu_util.h"
+#include "trigger_central.h"
 
 void setupBoardHardwareTestOverrides();
 
@@ -13,75 +14,36 @@ void setupBoardHardwareTestOverrides();
 // +3.3VA (on-board wideband). The MCU itself is always powered from 12V_Perm.
 static OutputPin powerEnablePin;
 
-// PWR/PA0 state captured in preHalInit, printed once the console is up
-static uint32_t bootPwrCsr;
-static bool bootPa0High;
-
 static void customBoardInitHardwareEarly() {
 	powerEnablePin.initPin("Power EN", Gpio::E10);
 	powerEnablePin.setValue(1);
-
-	efiPrintf("PRO-MS6 boot: SBF=%d WUF=%d PA0=%d resetCause=%s",
-		(int)((bootPwrCsr & PWR_CSR_SBF) != 0), (int)((bootPwrCsr & PWR_CSR_WUF) != 0), (int)bootPa0High,
-		getMCUResetCause(getMCUResetCause()));
 }
 
-// Enter STM32 standby with PA0 rising edge as the only wakeup source. Unlike stm32_standby()
-// this never returns: if WFI falls through (pending wakeup flag) it simply tries again.
-[[noreturn]] static void enterStandby() {
-	__disable_irq();
-	SysTick->CTRL = 0;
-
-	// Stop CAN: a frame nobody ACKs (wideband already unpowered) is retransmitted forever,
-	// and every frame pulses PA0 through U201/D202, which would wake us right back up.
-	RCC->APB1RSTR |= RCC_APB1RSTR_CAN1RST | RCC_APB1RSTR_CAN2RST;
-	RCC->APB1RSTR &= ~(RCC_APB1RSTR_CAN1RST | RCC_APB1RSTR_CAN2RST);
-
-	// A pending interrupt (USB, CAN, ADC, timers...) makes WFI fall through even with IRQs
-	// masked, so standby would never be entered. Disable and clear everything.
-	for (size_t i = 0; i < sizeof(NVIC->ICER) / sizeof(NVIC->ICER[0]); i++) {
-		NVIC->ICER[i] = 0xFFFFFFFF;
-		NVIC->ICPR[i] = 0xFFFFFFFF;
-	}
-	EXTI->IMR = 0;
-	EXTI->EMR = 0;
-	EXTI->PR = 0xFFFFFFFF;
-	SCB->ICSR = SCB_ICSR_PENDSTCLR_Msk | SCB_ICSR_PENDSVCLR_Msk;
-
-	RCC->APB1ENR |= RCC_APB1ENR_PWREN;
-	SCB->SCR |= SCB_SCR_SLEEPDEEP_Msk;
-	PWR->CR |= PWR_CR_PDDS;
-	PWR->CSR |= PWR_CSR_EWUP;
-
-	while (true) {
-		PWR->CR |= PWR_CR_CSBF | PWR_CR_CWUF;
-		__DSB();
-		__WFI();
-	}
-}
-
-// Called by Lua mcu_standby(). R306 pulls /Power/EN low once PE10 goes high-Z;
-// PA0 (key via Q201/Q202, or CAN wake via U201) wakes the MCU.
+// Called by Lua mcu_standby(), right before rusEFI's stm32_standby().
+// R306 pulls /Power/EN low once PE10 goes low; a key-on on PA0 (Q201/Q202) wakes the MCU.
 static void customBoardOnStandBy() {
 	powerEnablePin.setValue(0);
-	enterStandby();
 }
 
 // The F4 IWDG cannot be stopped and keeps running in standby, so ~500 ms after going to sleep
 // it resets the MCU. This runs before rusEFI arms the IWDG: after an IWDG reset with no wakeup
-// request (no PA0 wakeup event, PA0 low = key off and CAN idle) go straight back to standby.
-// The IWDG is not running in this boot, so this time the MCU stays asleep until PA0 rises.
+// request (no PA0 wakeup event and key off) go straight back to standby. The IWDG is not
+// running in this boot, so this time the MCU stays asleep until PA0 rises.
 static void customBoardPreHalInit() {
 	RCC->APB1ENR |= RCC_APB1ENR_PWREN;
 	RCC->AHB1ENR |= RCC_AHB1ENR_GPIOAEN;
 	(void)RCC->AHB1ENR;
 
-	bootPwrCsr = PWR->CSR;
-	bootPa0High = (GPIOA->IDR & GPIO_IDR_IDR_0) != 0;
-	bool wakeRequested = (bootPwrCsr & PWR_CSR_WUF) != 0 || bootPa0High;
+	bool wakeRequested = (PWR->CSR & PWR_CSR_WUF) != 0 || (GPIOA->IDR & GPIO_IDR_IDR_0) != 0;
 
 	if (!wakeRequested && getMCUResetCause() == Reset_Cause_IWatchdog) {
-		enterStandby();
+		SCB->SCR |= SCB_SCR_SLEEPDEEP_Msk;
+		PWR->CR |= PWR_CR_PDDS | PWR_CR_CSBF | PWR_CR_CWUF;
+		PWR->CSR |= PWR_CSR_EWUP;
+		while (true) {
+			__DSB();
+			__WFI();
+		}
 	}
 
 	// fresh flags for the next standby / wakeup decision
@@ -89,7 +51,7 @@ static void customBoardPreHalInit() {
 }
 
 // Battery voltage is sensed on 12V_SW (key line), so it doubles as the key-on signal.
-// Sleeps 5 s after a key-off; if the key was never on since boot (woken by CAN, or on
+// Sleeps 5 s after a key-off; if the key was never on since boot (short key blip, or on
 // the bench with USB only) it waits 60 s instead so the ECU stays reachable for a while.
 // Never sleeps while a PC has the USB enumerated.
 static const char standbyLuaScript[] = R"(
@@ -124,6 +86,112 @@ function onTick()
 	end
 end
 )";
+
+// Engine phase (which crank revolution is compression) from the MAP signal, for single cylinder
+// engines with a crank-only wheel. The intake stroke (360..720 after compression TDC) is where
+// the manifold pressure dips, so the cycle half holding the lowest MAP must be the second one.
+// Unlike stock "sync by MAP" this keeps checking at any RPM and fixes a wrong phase while running.
+// Active only with 1 cylinder, cam mode Inactive and no cam input. Logged as:
+//   "InstantMAP delta @ readout angles" = min MAP 0..360 minus min MAP 360..720 (> 0 = phase OK)
+//   "InstantMAP at readout angle"       = min MAP during the intake half
+//   "mapVvt_MAP_AT_CYCLE_COUNT"         = consecutive cycles that disagree with the current phase
+//   "Instant MAP sync counter"          = number of times the phase was flipped
+static constexpr float PHASE_MAP_MIN_DIFF_KPA = 5;
+static constexpr int PHASE_CYCLES_TO_SYNC = 2;	// no phase yet, or cranking
+static constexpr int PHASE_CYCLES_TO_FLIP = 4;	// running with phase: don't flip on a throttle blip
+
+static float mapMinPowerHalf = FLT_MAX;
+static float mapMinIntakeHalf = FLT_MAX;
+static float prevEnginePhase = 0;
+static bool cycleComplete = false;
+static int goodCycles = 0;
+static int wrongCycles = 0;
+
+static void resetMapPhaseCycle() {
+	mapMinPowerHalf = FLT_MAX;
+	mapMinIntakeHalf = FLT_MAX;
+}
+
+static void evaluateMapPhase() {
+	TriggerCentral* tc = getTriggerCentral();
+	float diff = mapMinPowerHalf - mapMinIntakeHalf;
+	tc->mapVvt_MAP_AT_DIFF = diff;
+	tc->mapVvt_MAP_AT_SPECIAL_POINT = mapMinIntakeHalf;
+
+	if (diff > PHASE_MAP_MIN_DIFF_KPA) {
+		goodCycles++;
+		wrongCycles = 0;
+	} else if (diff < -PHASE_MAP_MIN_DIFF_KPA) {
+		wrongCycles++;
+		goodCycles = 0;
+	}
+	// else: pulses too small to tell (high RPM / WOT), keep whatever phase we have
+	tc->mapVvt_MAP_AT_CYCLE_COUNT = wrongCycles;
+
+	bool phaseKnown = tc->triggerState.hasSynchronizedPhase();
+	int syncCounter = tc->triggerState.getSynchronizationCounter();
+
+	if (!phaseKnown && goodCycles >= PHASE_CYCLES_TO_SYNC) {
+		// current phase is right, just declare it
+		tc->syncEnginePhaseAndReport(2, syncCounter % 2);
+		return;
+	}
+
+	int cyclesToFlip = (!phaseKnown || getEngineRotationState()->isCranking()) ? PHASE_CYCLES_TO_SYNC : PHASE_CYCLES_TO_FLIP;
+	if (wrongCycles >= cyclesToFlip) {
+		// shift the engine phase by 360
+		tc->syncEnginePhaseAndReport(2, (syncCounter + 1) % 2);
+		tc->mapVvt_sync_counter++;
+		wrongCycles = 0;
+		goodCycles = 0;
+		// this cycle's halves are now mislabeled, start over on the next full cycle
+		cycleComplete = false;
+	}
+}
+
+// Called by rusEFI on every crank tooth (overrides the weak default), currentPhase is 0..720 from compression TDC
+void boardTriggerCallback(efitick_t timestamp, float currentPhase);
+void boardTriggerCallback(efitick_t timestamp, float currentPhase) {
+	bool active = engineConfiguration->cylindersCount == 1
+		&& engineConfiguration->vvtMode[0] == VVT_INACTIVE
+		&& !isBrainPinValid(engineConfiguration->camInputs[0])
+		&& getCrankDivider(getEngineRotationState()->getOperationMode()) == 2;
+	if (!active) {
+		return;
+	}
+
+	// engine stopped / trigger resync: forget everything learned so far
+	static efitick_t lastToothNt = 0;
+	static bool wasPhaseKnown = false;
+	bool phaseKnown = getTriggerCentral()->triggerState.hasSynchronizedPhase();
+	if (timestamp - lastToothNt > MS2NT(500) || (wasPhaseKnown && !phaseKnown)) {
+		cycleComplete = false;
+		goodCycles = 0;
+		wrongCycles = 0;
+		resetMapPhaseCycle();
+	}
+	lastToothNt = timestamp;
+	wasPhaseKnown = phaseKnown;
+
+	if (currentPhase < prevEnginePhase) {
+		// wrapped past 720: one engine cycle done (skip the partial first one)
+		bool evaluate = cycleComplete;
+		cycleComplete = true;
+		if (evaluate) {
+			// may clear cycleComplete again if it shifts the phase
+			evaluateMapPhase();
+		}
+		resetMapPhaseCycle();
+	}
+	prevEnginePhase = currentPhase;
+
+	float map = engine->outputChannels.instantMAPValue;
+	if (currentPhase < 360) {
+		mapMinPowerHalf = std::min(mapMinPowerHalf, map);
+	} else {
+		mapMinIntakeHalf = std::min(mapMinIntakeHalf, map);
+	}
+}
 
 // D208 blue = PE7, D207 green = PD7, D209 yellow = PE8. D206 red = PD4 is the critical LED (board.mk)
 Gpio getCommsLedPin() {
